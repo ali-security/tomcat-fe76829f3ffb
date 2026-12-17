@@ -133,6 +133,12 @@ public abstract class FileUploadBase {
     private long fileSizeMax = -1;
 
     /**
+     * The maximum permitted number of files that may be uploaded in a single
+     * request. A value of -1 indicates no maximum.
+     */
+    private long fileCountMax = -1;
+
+    /**
      * The content encoding to use when reading part headers.
      */
     private String headerEncoding;
@@ -232,6 +238,25 @@ public abstract class FileUploadBase {
         headerEncoding = encoding;
     }
 
+    /**
+     * Returns the maximum number of files allowed in a single request.
+     *
+     * @return The maximum number of files allowed in a single request. A value
+     *         of -1 indicates no maximum.
+     */
+    public long getFileCountMax() {
+        return fileCountMax;
+    }
+
+    /**
+     * Sets the maximum number of files allowed per request.
+     *
+     * @param fileCountMax The new limit. {@code -1} means no limit.
+     */
+    public void setFileCountMax(final long fileCountMax) {
+        this.fileCountMax = fileCountMax;
+    }
+
     // --------------------------------------------------------- Public methods
 
     /**
@@ -283,6 +308,10 @@ public abstract class FileUploadBase {
                 throw new NullPointerException("No FileItemFactory has been set.");
             }
             while (iter.hasNext()) {
+                if (items.size() == fileCountMax) {
+                    // The next item will exceed the limit.
+                    throw new FileCountLimitExceededException(ATTACHMENT, getFileCountMax());
+                }
                 final FileItemStream item = iter.next();
                 // Don't use getName() here to prevent an InvalidFileNameException.
                 final String fileName = ((FileItemIteratorImpl.FileItemStreamImpl) item).name;
@@ -1147,6 +1176,41 @@ public abstract class FileUploadBase {
             super(message, actual, permitted);
         }
 
+    }
+
+    /**
+     * Thrown to indicate that the number of files in a request exceeds the
+     * configured maximum.
+     */
+    public static class FileCountLimitExceededException
+            extends FileUploadException {
+
+        private static final long serialVersionUID = 6904179610227521789L;
+
+        /**
+         * The limit that was exceeded.
+         */
+        private final long limit;
+
+        /**
+         * Creates a new instance.
+         *
+         * @param message The detail message
+         * @param limit The limit that was exceeded
+         */
+        public FileCountLimitExceededException(final String message, final long limit) {
+            super(message);
+            this.limit = limit;
+        }
+
+        /**
+         * Retrieves the limit that was exceeded.
+         *
+         * @return The limit that was exceeded by the request
+         */
+        public long getLimit() {
+            return limit;
+        }
     }
 
     /**
