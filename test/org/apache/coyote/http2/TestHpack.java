@@ -17,6 +17,10 @@
 package org.apache.coyote.http2;
 
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.Assert;
 import org.junit.Test;
@@ -140,6 +144,122 @@ public class TestHpack {
         HpackDecoder decoder = new HpackDecoder();
         decoder.setHeaderEmitter(new HeadersListener(headers2));
         decoder.decode(output);
+    }
+
+
+    /*
+     * Header names and values must be decoded without using any state that is
+     * shared between invocations (CVE-2020-17527). If any such state is used, a
+     * header value from one header block can leak into the header value
+     * decoded from another header block.
+     */
+    @Test
+    public void testDecodeStringsConcurrently() throws Exception {
+        final int threadCount = 8;
+        final int iterations = 1000;
+        final int headersPerBlock = 20;
+        final int valueLength = 100;
+
+        // Each thread decodes its own header block which uses names and values
+        // that are unique to that thread. Use literal header fields without
+        // indexing so the dynamic table is not used. Alternate between plain
+        // and Huffman encoded values so both code paths are used.
+        final byte[][] blocks = new byte[threadCount][];
+        for (int t = 0; t < threadCount; t++) {
+            ByteBuffer block = ByteBuffer.allocate(8192);
+            for (int h = 0; h < headersPerBlock; h++) {
+                String name = "t" + t + "-h" + h;
+                String value = expectedValue(name, valueLength);
+                // Literal Header Field without Indexing - New Name
+                block.put((byte) 0x00);
+                writeRawString(block, name);
+                if (h % 2 == 0) {
+                    writeRawString(block, value);
+                } else {
+                    Assert.assertTrue(HPackHuffman.encode(block, value, false));
+                }
+            }
+            block.flip();
+            blocks[t] = new byte[block.remaining()];
+            block.get(blocks[t]);
+        }
+
+        final AtomicInteger decodedCount = new AtomicInteger();
+        final AtomicReference<String> failure = new AtomicReference<>();
+
+        final HpackDecoder decoder = new HpackDecoder();
+        decoder.setMaxHeaderCount(-1);
+        decoder.setMaxHeaderSize(-1);
+        decoder.setHeaderEmitter(new HpackDecoder.HeaderEmitter() {
+            @Override
+            public void emitHeader(String name, String value) {
+                String expected = expectedValue(name, valueLength);
+                if (!expected.equals(value)) {
+                    failure.compareAndSet(null, "Header [" + name + "] had value [" + value +
+                            "] rather than [" + expected + "]");
+                }
+                decodedCount.incrementAndGet();
+            }
+            @Override
+            public void setHeaderException(StreamException streamException) {
+                // NO-OP
+            }
+            @Override
+            public void validateHeaders() throws StreamException {
+                // NO-OP
+            }
+        });
+
+        final CountDownLatch startLatch = new CountDownLatch(1);
+        Thread[] threads = new Thread[threadCount];
+        for (int t = 0; t < threadCount; t++) {
+            final byte[] block = blocks[t];
+            threads[t] = new Thread() {
+                @Override
+                public void run() {
+                    try {
+                        startLatch.await();
+                        for (int i = 0; i < iterations && failure.get() == null; i++) {
+                            ByteBuffer input = ByteBuffer.wrap(block);
+                            decoder.decode(input);
+                            if (input.hasRemaining()) {
+                                failure.compareAndSet(null, "Incomplete decode with [" +
+                                        input.remaining() + "] bytes remaining");
+                            }
+                        }
+                    } catch (Throwable e) {
+                        failure.compareAndSet(null, "Decoding failed: " + e.toString());
+                    }
+                }
+            };
+            threads[t].start();
+        }
+        startLatch.countDown();
+        for (Thread thread : threads) {
+            thread.join();
+        }
+
+        Assert.assertNull(failure.get(), failure.get());
+        Assert.assertEquals(threadCount * iterations * headersPerBlock, decodedCount.get());
+    }
+
+
+    private static String expectedValue(String name, int length) {
+        // The thread number is the first digit of the name
+        char c = (char) ('a' + (name.charAt(1) - '0'));
+        StringBuilder sb = new StringBuilder(length);
+        for (int i = 0; i < length; i++) {
+            sb.append(c);
+        }
+        return sb.toString();
+    }
+
+
+    private static void writeRawString(ByteBuffer target, String value) {
+        // Length (7-bit prefix, no Huffman encoding) followed by the octets
+        target.put((byte) 0x00);
+        Hpack.encodeInteger(target, value.length(), 7);
+        target.put(value.getBytes(StandardCharsets.ISO_8859_1));
     }
 
 
