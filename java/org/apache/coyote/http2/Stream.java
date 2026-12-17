@@ -393,6 +393,7 @@ public class Stream extends AbstractStream implements HeaderEmitter {
             return;
         }
 
+        handler.getHpackDecoder().setHeaderEmitter(Http2UpgradeHandler.HEADER_SINK);
         throw headerException;
     }
 
