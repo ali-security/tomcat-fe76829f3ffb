@@ -664,7 +664,10 @@ public class Stream extends AbstractStream implements HeaderEmitter {
 
 
     void close(Http2Exception http2Exception) {
-        if (http2Exception instanceof StreamException) {
+        if (http2Exception instanceof ConnectionException) {
+            handler.closeConnection(http2Exception);
+        } else if (http2Exception != null) {
+            // StreamException (null means clean-up only, no reset is sent)
             try {
                 StreamException se = (StreamException) http2Exception;
                 if (log.isDebugEnabled()) {
@@ -686,13 +689,13 @@ public class Stream extends AbstractStream implements HeaderEmitter {
                 ce.initCause(ioe);
                 handler.closeConnection(ce);
             }
-        } else {
-            handler.closeConnection(http2Exception);
         }
         // Reads wait internally so need to call a method to break the wait()
         if (inputBuffer != null) {
             inputBuffer.receiveReset();
         }
+        // If processing of this stream has not started, it never will
+        handler.discardQueuedStream(this);
     }
 
 
