@@ -129,7 +129,7 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
     private long writeTimeout = Http2Protocol.DEFAULT_WRITE_TIMEOUT;
 
     private final Map<Integer,Stream> streams = new ConcurrentHashMap<>();
-    private final AtomicInteger activeRemoteStreamCount = new AtomicInteger(0);
+    final AtomicInteger activeRemoteStreamCount = new AtomicInteger(0);
     // Start at -1 so the 'add 2' logic in closeIdleStreams() works
     private volatile int maxActiveRemoteStreamId = -1;
     private volatile int maxProcessedStreamId;
@@ -179,7 +179,7 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
             Stream stream = new Stream(key, this, coyoteRequest);
             streams.put(key, stream);
             maxActiveRemoteStreamId = 1;
-            activeRemoteStreamCount.set(1);
+            stream.incrementActiveRemoteStreamCount();
             maxProcessedStreamId = 1;
         }
     }
@@ -292,6 +292,11 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
                 queuedRunnable.offer(streamRunnable);
             }
         }
+    }
+
+
+    protected void decrementActiveRemoteStreamCount(Stream stream) {
+        stream.decrementAndGetActiveRemoteStreamCount();
     }
 
 
@@ -634,7 +639,7 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
             header[4] = FLAG_END_OF_STREAM;
             stream.sentEndOfStream();
             if (!stream.isActive()) {
-                activeRemoteStreamCount.decrementAndGet();
+                decrementActiveRemoteStreamCount(stream);
             }
         }
         if (writeable) {
@@ -912,7 +917,7 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
     }
 
 
-    private Stream getStream(int streamId, boolean unknownIsError) throws ConnectionException {
+    Stream getStream(int streamId, boolean unknownIsError) throws ConnectionException {
         Integer key = Integer.valueOf(streamId);
         Stream result = streams.get(key);
         if (result == null && unknownIsError) {
@@ -1360,7 +1365,7 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
         if (stream != null) {
             stream.receivedEndOfStream();
             if (!stream.isActive()) {
-                activeRemoteStreamCount.decrementAndGet();
+                decrementActiveRemoteStreamCount(stream);
             }
         }
     }
@@ -1396,8 +1401,15 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
             stream.checkState(FrameType.HEADERS);
             stream.receivedStartOfHeaders(headersEndStream);
             closeIdleStreams(streamId);
-            if (localSettings.getMaxConcurrentStreams() < activeRemoteStreamCount.incrementAndGet()) {
-                activeRemoteStreamCount.decrementAndGet();
+            // Count the stream as active as soon as the headers start to be
+            // received. The call is a NO-OP if the stream has already been
+            // added to the count of active streams (e.g. trailer headers). Note
+            // that the stream may have been created by an earlier PRIORITY
+            // frame in which case this is the first time it is counted as
+            // active.
+            stream.incrementActiveRemoteStreamCount();
+            if (localSettings.getMaxConcurrentStreams() < activeRemoteStreamCount.get()) {
+                decrementActiveRemoteStreamCount(stream);
                 throw new StreamException(sm.getString("upgradeHandler.tooManyRemoteStreams",
                         Long.toString(localSettings.getMaxConcurrentStreams())),
                         Http2Error.REFUSED_STREAM, streamId);
@@ -1473,7 +1485,11 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
         increaseOverheadCount(overheadResetFactor);
         Stream stream = getStream(streamId, true);
         stream.checkState(FrameType.RST);
+        boolean active = stream.isActive();
         stream.receiveReset(errorCode);
+        if (active) {
+            decrementActiveRemoteStreamCount(stream);
+        }
     }
 
 
