@@ -72,6 +72,7 @@ import org.apache.catalina.connector.RequestFacade;
 import org.apache.catalina.connector.ResponseFacade;
 import org.apache.catalina.util.ServerInfo;
 import org.apache.catalina.util.URLEncoder;
+import org.apache.tomcat.util.http.RequestUtil;
 import org.apache.tomcat.util.res.StringManager;
 import org.apache.tomcat.util.security.Escape;
 import org.apache.tomcat.util.security.PrivilegedGetTccl;
@@ -1171,7 +1172,8 @@ public class DefaultServlet extends HttpServlet {
             location.append('?');
             location.append(request.getQueryString());
         }
-        response.sendRedirect(response.encodeRedirectURL(location.toString()));
+        // Avoid protocol relative redirects
+        response.sendRedirect(response.encodeRedirectURL(RequestUtil.collapseLeadingSlashes(location.toString())));
     }
 
     /**
