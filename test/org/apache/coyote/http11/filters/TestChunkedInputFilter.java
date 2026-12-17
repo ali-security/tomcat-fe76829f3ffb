@@ -16,9 +16,14 @@
  */
 package org.apache.coyote.http11.filters;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.PrintWriter;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.servlet.ServletException;
 import javax.servlet.http.HttpServlet;
@@ -420,6 +425,120 @@ public class TestChunkedInputFilter extends TomcatBaseTest {
             }
             Assert.assertEquals(0, servlet.getCountRead());
             Assert.assertTrue(servlet.getExceptionDuringRead());
+        }
+    }
+
+    /*
+     * A trailer header that exceeds maxTrailerSize triggers an IOException
+     * that the application swallows. Tomcat must still treat the request as
+     * failed and close the connection rather than parse the remainder of the
+     * oversized trailer as a new (smuggled) request.
+     */
+    @Test
+    public void testTrailerHeaderTooLargeSwallowExceptionNoSmuggling() throws Exception {
+
+        // Setup Tomcat instance
+        Tomcat tomcat = getTomcatInstance();
+
+        // No file system docBase required
+        Context ctx = tomcat.addContext("", null);
+
+        Tomcat.addServlet(ctx, "servlet", new SwallowBodyServlet(true));
+        ctx.addServletMappingDecoded("/", "servlet");
+        CountingServlet smuggledServlet = new CountingServlet();
+        Tomcat.addServlet(ctx, "smuggled", smuggledServlet);
+        ctx.addServletMappingDecoded("/smuggled", "smuggled");
+
+        // Limit the size of the trailing header so the trailer below exceeds it
+        tomcat.getConnector().setProperty("maxTrailerSize", "10");
+        tomcat.start();
+
+        String request =
+            "POST / HTTP/1.1" + SimpleHttpClient.CRLF +
+            "Host: localhost" + SimpleHttpClient.CRLF +
+            "Transfer-encoding: chunked" + SimpleHttpClient.CRLF +
+            "Content-Type: application/x-www-form-urlencoded" + SimpleHttpClient.CRLF +
+            SimpleHttpClient.CRLF +
+            "3" + SimpleHttpClient.CRLF +
+            "a=0" + SimpleHttpClient.CRLF +
+            "0" + SimpleHttpClient.CRLF +
+            "x-trailer: " +
+            "GET /smuggled HTTP/1.1" + SimpleHttpClient.CRLF +
+            "Host: localhost" + SimpleHttpClient.CRLF +
+            "Connection: close" + SimpleHttpClient.CRLF +
+            SimpleHttpClient.CRLF;
+
+        String response;
+        Socket socket = new Socket("localhost", tomcat.getConnector().getLocalPort());
+        try {
+            socket.setSoTimeout(30000);
+            OutputStream os = socket.getOutputStream();
+            os.write(request.getBytes(StandardCharsets.ISO_8859_1));
+            os.flush();
+
+            InputStream is = socket.getInputStream();
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            byte[] buf = new byte[1024];
+            int read;
+            while ((read = is.read(buf)) > -1) {
+                baos.write(buf, 0, read);
+            }
+            response = new String(baos.toByteArray(), StandardCharsets.ISO_8859_1);
+        } finally {
+            socket.close();
+        }
+
+        Assert.assertTrue(response, response.startsWith("HTTP/1.1 400"));
+        // Only one response - the remainder of the trailer must not have been
+        // processed as a second request
+        Assert.assertEquals(response, -1, response.indexOf("HTTP/1.1 ", 1));
+        Assert.assertEquals(0, smuggledServlet.getCount());
+    }
+
+    private static class CountingServlet extends HttpServlet {
+        private static final long serialVersionUID = 1L;
+
+        private final AtomicInteger count = new AtomicInteger();
+
+        @Override
+        protected void doGet(HttpServletRequest req, HttpServletResponse resp)
+                throws ServletException, IOException {
+            count.incrementAndGet();
+            resp.setContentType("text/plain");
+            resp.getWriter().write("SMUGGLED");
+        }
+
+        public int getCount() {
+            return count.get();
+        }
+    }
+
+    private static class SwallowBodyServlet extends HttpServlet {
+        private static final long serialVersionUID = 1L;
+
+        private final boolean swallowException;
+
+        SwallowBodyServlet(boolean swallowException) {
+            this.swallowException = swallowException;
+        }
+
+        @Override
+        protected void doPost(HttpServletRequest req, HttpServletResponse resp)
+                throws ServletException, IOException {
+            resp.setContentType("text/plain");
+            PrintWriter pw = resp.getWriter();
+
+            // Read the body
+            InputStream is = req.getInputStream();
+            try {
+                while (is.read() > -1) {
+                }
+                pw.write("OK");
+            } catch (IOException ioe) {
+                if (!swallowException) {
+                    throw ioe;
+                }
+            }
         }
     }
 
