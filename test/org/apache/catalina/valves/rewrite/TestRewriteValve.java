@@ -16,9 +16,14 @@
  */
 package org.apache.catalina.valves.rewrite;
 
+import java.io.File;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.URL;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -29,6 +34,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import org.apache.catalina.Context;
+import org.apache.catalina.Wrapper;
 import org.apache.catalina.servlets.DefaultServlet;
 import org.apache.catalina.startup.TesterServlet;
 import org.apache.catalina.startup.Tomcat;
@@ -143,12 +149,63 @@ public class TestRewriteValve extends TomcatBaseTest {
     }
 
     @Test
-    public void testQueryString() throws Exception {
+    public void testQueryStringTargetOnly() throws Exception {
+        doTestRewrite("RewriteRule ^/b/(.*) /c/$1?je=2", "/b/id=1", "/c/id=1", "je=2");
+    }
+
+    @Test
+    public void testQueryStringTargetOnlyQSA() throws Exception {
+        doTestRewrite("RewriteRule ^/b/(.*) /c/$1?je=2 [QSA]", "/b/id=1", "/c/id=1", "je=2");
+    }
+
+    @Test
+    public void testQueryStringTargetOnlyQS() throws Exception {
         doTestRewrite("RewriteRule ^/b/(.*) /c?$1", "/b/id=1", "/c", "id=1");
     }
 
     @Test
+    public void testQueryStringTargetOnlyQSAQS() throws Exception {
+        doTestRewrite("RewriteRule ^/b/(.*) /c?$1 [QSA]", "/b/id=1", "/c", "id=1");
+    }
+
+    @Test
+    public void testQueryStringSourceOnly() throws Exception {
+        doTestRewrite("RewriteRule ^/b/(.*) /c/$1", "/b/d?id=1", "/c/d", "id=1");
+    }
+
+    @Test
+    public void testQueryStringSourceOnlyQSA() throws Exception {
+        doTestRewrite("RewriteRule ^/b/(.*) /c/$1 [QSA]", "/b/d?id=1", "/c/d", "id=1");
+    }
+
+    @Test
+    public void testQueryStringSourceAndTarget() throws Exception {
+        doTestRewrite("RewriteRule ^/b/(.*) /c/$1?id=1", "/b/d?je=2", "/c/d", "id=1");
+    }
+
+    @Test
+    public void testQueryStringSourceAndTargetQSA() throws Exception {
+        doTestRewrite("RewriteRule ^/b/(.*) /c/$1?id=1 [QSA]", "/b/d?je=2", "/c/d", "id=1&je=2");
+    }
+
+    @Test
+    public void testQueryStringEncoded01() throws Exception {
+        doTestRewrite("RewriteCond %{QUERY_STRING} a=(.*)\nRewriteRule ^/b.*$ /%1", "/b?a=c", "/c", "a=c");
+    }
+
+    @Test
+    public void testQueryStringEncoded02() throws Exception {
+        doTestRewrite("RewriteCond %{QUERY_STRING} a=(.*)\nRewriteRule ^/b.*$ /z/%1", "/b?a=%2e%2e%2fc%2faAbB",
+                "/z/%2e%2e%2fc%2faAbB", "a=%2e%2e%2fc%2faAbB");
+    }
+
+    @Test
     public void testQueryStringRemove() throws Exception {
+        doTestRewrite("RewriteRule ^/b/(.*) /c/$1?", "/b/d?id=1", "/c/d", null);
+    }
+
+    @Test
+    public void testQueryStringRemoveInvalid() throws Exception {
         doTestRewrite("RewriteRule ^/b/(.*) /c/$1?", "/b/d?=1", "/c/d", null);
     }
 
@@ -474,7 +531,7 @@ public class TestRewriteValve extends TomcatBaseTest {
         // https://bz.apache.org/bugzilla/show_bug.cgi?id=60116
         doTestRewrite("RewriteCond %{QUERY_STRING} a=([a-z]*) [NC]\n"
                 + "RewriteRule .* - [E=X-Test:%1]",
-                    "/c?a=aAa", "/c", null, "aAa");
+                    "/c?a=aAa", "/c", "a=aAa", "aAa");
     }
 
 
@@ -597,12 +654,16 @@ public class TestRewriteValve extends TomcatBaseTest {
             // were written into the request target
             Assert.assertEquals(400, rc);
         } else {
+            // If there is an expected URI, the request should be successful
+            Assert.assertEquals(200, rc);
             String body = res.toString();
             RequestDescriptor requestDesc = SnoopResult.parse(body);
             String requestURI = requestDesc.getRequestInfo("REQUEST-URI");
             Assert.assertEquals(expectedURI, requestURI);
 
-            if (expectedQueryString != null) {
+            if (expectedQueryString == null) {
+                Assert.assertTrue(requestDesc.getParams().isEmpty());
+            } else {
                 String queryString = requestDesc.getRequestInfo("REQUEST-QUERY-STRING");
                 Assert.assertEquals(expectedQueryString, queryString);
             }
@@ -815,5 +876,141 @@ public class TestRewriteValve extends TomcatBaseTest {
         Assert.assertTrue(body, body.contains("REQUEST-URI: /target/xyz"));
         Assert.assertTrue(body, body.contains("REQUEST-PATH-INFO: /xyz"));
         Assert.assertFalse(body, body.contains("a=1"));
+    }
+
+
+    /*
+     * A rewrite rule that copies the (still encoded) query string into the
+     * path can introduce encoded '.' and '/' characters into the rewritten URL.
+     * The rewritten URL has to be decoded before it is normalized. If it is
+     * normalized first, the traversal only appears once the URL is decoded and
+     * the protection for /WEB-INF/ and /META-INF/ can be bypassed.
+     */
+    private static final String TRAVERSAL_RULE =
+            "RewriteCond %{QUERY_STRING} a=(.*)\nRewriteRule ^/b.*$ /z/%1";
+    private static final String TRAVERSAL_PUBLIC_CONTENT = "public-content";
+    private static final String TRAVERSAL_SECRET_CONTENT = "secret-content";
+    private static final String TRAVERSAL_UPLOAD_CONTENT = "uploaded-content";
+
+
+    @Test
+    public void testEncodedTraversalToWebInfGet() throws Exception {
+        doTestEncodedTraversalGet("WEB-INF");
+    }
+
+
+    @Test
+    public void testEncodedTraversalToMetaInfGet() throws Exception {
+        doTestEncodedTraversalGet("META-INF");
+    }
+
+
+    @Test
+    public void testEncodedTraversalToWebInfPut() throws Exception {
+        doTestEncodedTraversalPut("WEB-INF");
+    }
+
+
+    @Test
+    public void testEncodedTraversalToMetaInfPut() throws Exception {
+        doTestEncodedTraversalPut("META-INF");
+    }
+
+
+    private void doTestEncodedTraversalGet(String protectedDir) throws Exception {
+        File docBase = createTraversalDocBase(protectedDir);
+        startTraversalContext(docBase);
+
+        // The rule is active: an encoded traversal to a resource that is not
+        // protected is decoded and normalized and the resource is served.
+        ByteChunk res = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + "/b?a=%2e%2e%2fpublic.txt", res, null);
+        Assert.assertEquals(HttpServletResponse.SC_OK, rc);
+        Assert.assertEquals(TRAVERSAL_PUBLIC_CONTENT, res.toString());
+
+        // An encoded traversal into the protected directory must be blocked
+        res.recycle();
+        rc = getUrl("http://localhost:" + getPort() + "/b?a=%2e%2e%2f" + protectedDir +
+                "%2fsecret.txt", res, null);
+        Assert.assertEquals(HttpServletResponse.SC_NOT_FOUND, rc);
+        Assert.assertFalse(res.toString(), res.toString().contains(TRAVERSAL_SECRET_CONTENT));
+
+        // Mixed case encoding must not make any difference
+        res.recycle();
+        rc = getUrl("http://localhost:" + getPort() + "/b?a=%2E%2E%2F" + protectedDir +
+                "%2Fsecret.txt", res, null);
+        Assert.assertEquals(HttpServletResponse.SC_NOT_FOUND, rc);
+        Assert.assertFalse(res.toString(), res.toString().contains(TRAVERSAL_SECRET_CONTENT));
+    }
+
+
+    private void doTestEncodedTraversalPut(String protectedDir) throws Exception {
+        File docBase = createTraversalDocBase(protectedDir);
+        startTraversalContext(docBase);
+
+        // The rule is active and PUT is enabled: an encoded traversal to a
+        // location that is not protected is decoded and normalized and the
+        // resource is written.
+        File uploaded = new File(docBase, "uploaded.txt");
+        int rc = doPut("http://localhost:" + getPort() + "/b?a=%2e%2e%2fuploaded.txt");
+        Assert.assertTrue("Unexpected status code [" + rc + "]",
+                rc == HttpServletResponse.SC_CREATED || rc == HttpServletResponse.SC_NO_CONTENT);
+        Assert.assertTrue(uploaded.isFile());
+
+        // An encoded traversal into the protected directory must be blocked
+        File target = new File(docBase, protectedDir + File.separator + "evil.txt");
+        rc = doPut("http://localhost:" + getPort() + "/b?a=%2e%2e%2f" + protectedDir + "%2fevil.txt");
+        Assert.assertEquals(HttpServletResponse.SC_NOT_FOUND, rc);
+        Assert.assertFalse(target.exists());
+
+        // Nor may an existing protected resource be overwritten
+        File secret = new File(docBase, protectedDir + File.separator + "secret.txt");
+        rc = doPut("http://localhost:" + getPort() + "/b?a=%2e%2e%2f" + protectedDir + "%2fsecret.txt");
+        Assert.assertEquals(HttpServletResponse.SC_NOT_FOUND, rc);
+        Assert.assertEquals(TRAVERSAL_SECRET_CONTENT,
+                new String(Files.readAllBytes(secret.toPath()), StandardCharsets.ISO_8859_1));
+    }
+
+
+    private File createTraversalDocBase(String protectedDir) throws IOException {
+        File docBase = new File(getTemporaryDirectory(), "rewrite-traversal");
+        File dir = new File(docBase, protectedDir);
+        Assert.assertTrue(dir.mkdirs());
+        Files.write(new File(docBase, "public.txt").toPath(),
+                TRAVERSAL_PUBLIC_CONTENT.getBytes(StandardCharsets.ISO_8859_1));
+        Files.write(new File(dir, "secret.txt").toPath(),
+                TRAVERSAL_SECRET_CONTENT.getBytes(StandardCharsets.ISO_8859_1));
+        return docBase;
+    }
+
+
+    private void startTraversalContext(File docBase) throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        Context ctx = tomcat.addContext("", docBase.getAbsolutePath());
+
+        RewriteValve rewriteValve = new RewriteValve();
+        ctx.getPipeline().addValve(rewriteValve);
+        rewriteValve.setConfiguration(TRAVERSAL_RULE);
+
+        Wrapper w = Tomcat.addServlet(ctx, "default", new DefaultServlet());
+        w.addInitParameter("readonly", "false");
+        ctx.addServletMappingDecoded("/", "default");
+
+        tomcat.start();
+    }
+
+
+    private static int doPut(String path) throws IOException {
+        HttpURLConnection connection = (HttpURLConnection) new URL(path).openConnection();
+        connection.setRequestMethod("PUT");
+        connection.setDoOutput(true);
+        connection.setReadTimeout(DEFAULT_CLIENT_TIMEOUT_MS);
+        try (OutputStream os = connection.getOutputStream()) {
+            os.write(TRAVERSAL_UPLOAD_CONTENT.getBytes(StandardCharsets.ISO_8859_1));
+        }
+        int rc = connection.getResponseCode();
+        connection.disconnect();
+        return rc;
     }
 }
